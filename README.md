@@ -57,7 +57,7 @@ taskbar there is no empty space and the mod has no visible effect.
 | --- | --- | --- |
 | Refresh interval (ms) | `250` | How often the visible dock is re-measured and the region updated. Lower is more responsive; uses slightly more CPU. Clamped 50–2000. |
 | Clickable side padding (px) | `0` | Extra clickable pixels kept on each side of the dock before the click-through area begins. 0 hugs the dock exactly. |
-| Container-ignore threshold (% of bar width) | `90` | Any taskbar element wider than this % of the taskbar width is treated as a full-width background/container and ignored. 100 disables the guard. Clamped 10–100. |
+| Container-ignore threshold (% of bar width) | `90` | Any taskbar element wider than this % of the taskbar width is treated as a full-width background/container and ignored. 100 disables the guard. In other words, a dock that spans >90% of the width is treated as full-width with no click-through capability. Lowering this value allows for smaller "docks" to still be treated as full width, disabling click-through if above the threshold. Clamped 10–100. |
 | Island split gap (px) | `120` | Dock content separated by a horizontal gap wider than this many physical pixels is treated as a separate floating island with its own click-through rectangle. Clamped 8–4000. |
 
 ## License
