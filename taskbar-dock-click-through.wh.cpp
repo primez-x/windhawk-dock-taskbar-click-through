@@ -2,7 +2,7 @@
 // @id              taskbar-dock-click-through
 // @name            Taskbar Dock Click-Through
 // @description     Passes mouse clicks through the empty area of a centered/floating taskbar to the windows and desktop beneath, sized live to the visible dock.
-// @version         1.0
+// @version         1.1
 // @author          Matt Pincoski
 // @include         explorer.exe
 // @architecture    x86-64
