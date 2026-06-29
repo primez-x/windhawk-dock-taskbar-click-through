@@ -1,0 +1,6 @@
+# Windhawk / headless build artifacts
+*.dll
+*.rsp
+*.o
+*.obj
+*.pdb
