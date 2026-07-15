@@ -3,6 +3,48 @@
 All notable changes to this mod are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.4] - 2026-07-14
+
+### Fixed
+- **DPI-scaled side padding.** `Clickable side padding (px)` is now interpreted
+  in logical pixels and scaled by each monitor's DPI, matching how styler
+  themes author their padding. A raw-pixel value that cleared the dock's
+  styled edge at 100% scale clipped its border and rounded corner at 125%+.
+
+## [1.3] - 2026-07-14
+
+Resilience against taskbar elements that expose no geometry to UI Automation.
+
+### Added
+- **Ghost element handling.** Some tray elements are present and visible (or
+  occupy layout space while hidden) yet expose no geometry through *any* UIA
+  channel — on some Windows builds this includes the clock/notification
+  button (`SystemTray.AccentText`): `BoundingRectangle` fails, hit-testing
+  doesn't resolve it, and it even aborts bulk `FindAll` queries. Such
+  "ghosts" are now detected; the mod first tries the legacy MSAA bridge
+  (`LegacyIAccessible` → `IAccessible::accLocation`) for their true bounds,
+  and otherwise extends the neighboring island by the new **Unmeasurable
+  element allowance** setting (default 110 px, DPI-scaled) past the ghost's
+  nearest measurable neighbor — worst case some empty strip stays clickable,
+  which beats shearing real content off the dock.
+
+### Changed
+- **Fault-tolerant tree traversal.** Content discovery switched from
+  `FindAll(TreeScope_Subtree)` — which silently aborts the whole query at the
+  first faulty automation peer, hiding every element after it — to a manual
+  `RawViewWalker` depth-first walk with per-node error handling and a node
+  budget.
+
+## [1.2] - 2026-07-14
+
+### Fixed
+- **Full-height island rects.** Click regions now span the taskbar window's
+  full height instead of hugging the measured content's vertical extent.
+  `SetWindowRgn` clips rendering as well as input, so content-height rects
+  shaved a few pixels off the styled dock's vertical margins, borders, and
+  rounded corners. Click-through only ever reclaims horizontal strips, so
+  nothing is lost.
+
 ## [1.1] - 2026-06-25
 
 Dynamic multi-island support and DPI-robust edge coverage.

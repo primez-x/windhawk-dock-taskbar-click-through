@@ -2,7 +2,7 @@
 // @id              taskbar-dock-click-through
 // @name            Taskbar Dock Click-Through
 // @description     Passes mouse clicks through the empty area of a centered/floating taskbar to the windows and desktop beneath, sized live to the visible dock.
-// @version         1.1
+// @version         1.4
 // @author          Matt Pincoski
 // @include         explorer.exe
 // @architecture    x86-64
@@ -30,7 +30,12 @@ that content into one or more *islands* by horizontal gap, so it adapts
 automatically to a single centered dock, a two-island app+tray layout, or a
 three-island widgets+apps+tray layout, and applies a matching multi-rectangle
 window region (`SetWindowRgn`) that keeps every island clickable while the empty
-space between and around them stays click-through. It re-measures on an interval,
+space between and around them stays click-through. Elements that are present
+but expose no geometry to UI Automation at all (on some Windows builds this
+includes the clock/notification button) are still detected: the mod first tries
+the legacy MSAA accessibility bridge for their bounds, and otherwise reserves a
+DPI-scaled allowance past their measurable neighbor (see *Unmeasurable element
+allowance*) so they are never clipped. It re-measures on an interval,
 so the region tracks the dock as apps open and close, and it handles every taskbar
 (primary and secondary monitors) independently. When the dock can't be measured
 (e.g. while the taskbar is auto-hidden), it falls safe to the full clickable bar.
@@ -55,7 +60,18 @@ so the region tracks the dock as apps open and close, and it handles every taskb
   $name: Clickable side padding (px)
   $description: >-
     Extra clickable pixels kept on each side of the dock before the click-through
-    area begins. 0 hugs the dock exactly.
+    area begins, scaled by each monitor's DPI (the value is in logical px, like
+    the styler theme's own padding). 0 hugs the measured content exactly.
+- ghostAllowance: 110
+  $name: Unmeasurable element allowance (px)
+  $description: >-
+    Some taskbar elements are visible but expose no geometry to UI Automation
+    at all (on some Windows builds this includes the clock/notification
+    button). When such an element is detected, the dock island next to it is
+    extended by this many pixels (scaled by the monitor's DPI) so the element
+    is never clipped. Raise it if the dock's edge is still cut off next to an
+    unmeasurable element; lower it if too much empty space stays clickable.
+    Clamped to 0-600.
 - maxContentWidthPercent: 90
   $name: Container-ignore threshold (% of bar width)
   $description: >-
@@ -79,6 +95,7 @@ so the region tracks the dock as apps open and close, and it handles every taskb
 #include <windhawk_utils.h>
 
 #include <commctrl.h>
+#include <oleacc.h>
 #include <uiautomation.h>
 
 #include <algorithm>
@@ -99,6 +116,7 @@ constexpr LONG kEdgeSnapPx = 48;
 struct {
     int pollIntervalMs;
     int horizontalPadding;
+    int ghostAllowance;
     int maxContentWidthPercent;
     int islandGapPx;
 } g_settings;
@@ -204,11 +222,130 @@ static bool IsDockContentClass(std::wstring_view cn) {
     return false;
 }
 
+// Attempts to resolve an element's bounding rect via the MSAA bridge
+// (LegacyIAccessible / IAccessible::accLocation). Some automation peers
+// (e.g. the Win11 clock/notification button on some builds) return no UIA
+// bounding rectangle at all while remaining visible and clickable; the MSAA
+// path is computed differently and sometimes still knows the geometry.
+static bool TryLegacyAccessibleRect(IUIAutomationElement* el, RECT* out) {
+    IUnknown* patUnk = nullptr;
+    if (FAILED(el->GetCurrentPattern(UIA_LegacyIAccessiblePatternId,
+                                     &patUnk)) ||
+        !patUnk) {
+        return false;
+    }
+    IUIAutomationLegacyIAccessiblePattern* pat = nullptr;
+    HRESULT hr = patUnk->QueryInterface(IID_PPV_ARGS(&pat));
+    patUnk->Release();
+    if (FAILED(hr) || !pat) {
+        return false;
+    }
+    IAccessible* acc = nullptr;
+    hr = pat->GetIAccessible(&acc);
+    pat->Release();
+    if (FAILED(hr) || !acc) {
+        return false;
+    }
+    long l = 0, t = 0, w = 0, h = 0;
+    VARIANT self;
+    VariantInit(&self);
+    self.vt = VT_I4;
+    self.lVal = CHILDID_SELF;
+    hr = acc->accLocation(&l, &t, &w, &h, self);
+    acc->Release();
+    if (FAILED(hr) || w <= 0 || h <= 0) {
+        return false;
+    }
+    *out = RECT{l, t, l + w, t + h};
+    return true;
+}
+
+// Result of scanning the taskbar's automation tree for dock content.
+struct DockScan {
+    std::vector<RECT> items;  // measurable dock content, screen px
+    // Ghosts: dock-content elements that exist in the tree but expose no
+    // geometry through any channel (UIA bounding rect and MSAA both fail).
+    // Each records the rect of the nearest preceding measurable dock element
+    // in document order, so the caller can reserve space on that side.
+    struct Ghost {
+        bool hasPrev;
+        RECT prevRect;
+    };
+    std::vector<Ghost> ghosts;
+    bool hasLastValid = false;
+    RECT lastValid{};
+    LONG dockTop = MAXLONG;
+    LONG dockBottom = MINLONG;
+};
+
+// Manual depth-first walk. FindAll(TreeScope_Subtree) aborts the whole query
+// at the first faulty automation peer, silently hiding every element after
+// it (observed with the Win11 clock/notification button) -- a per-node walk
+// with per-call error handling keeps going past broken subtrees.
+static void WalkDockContent(IUIAutomationTreeWalker* walker,
+                            IUIAutomationElement* node,
+                            LONG winWidth,
+                            int depth,
+                            int& budget,
+                            DockScan& scan) {
+    if (!node || depth > 24 || budget <= 0) {
+        return;
+    }
+    budget--;
+
+    BSTR cn = nullptr;
+    bool include = false;
+    if (SUCCEEDED(node->get_CurrentClassName(&cn)) && cn) {
+        include = IsDockContentClass(cn);
+        SysFreeString(cn);
+    }
+
+    if (include) {
+        RECT r{};
+        bool haveRect =
+            (SUCCEEDED(node->get_CurrentBoundingRectangle(&r)) &&
+             RectValid(r)) ||
+            (TryLegacyAccessibleRect(node, &r) && RectValid(r));
+        if (haveRect) {
+            // Ignore any element at/above the container-width threshold:
+            // that's a full-width background/host, not visible dock content.
+            if ((r.right - r.left) * 100 <
+                winWidth * g_settings.maxContentWidthPercent) {
+                scan.items.push_back(r);
+                scan.hasLastValid = true;
+                scan.lastValid = r;
+                if (r.top < scan.dockTop) scan.dockTop = r.top;
+                if (r.bottom > scan.dockBottom) scan.dockBottom = r.bottom;
+            }
+        } else {
+            scan.ghosts.push_back({scan.hasLastValid, scan.lastValid});
+        }
+    }
+
+    IUIAutomationElement* child = nullptr;
+    if (SUCCEEDED(walker->GetFirstChildElement(node, &child)) && child) {
+        IUIAutomationElement* cur = child;
+        while (cur) {
+            WalkDockContent(walker, cur, winWidth, depth + 1, budget, scan);
+            IUIAutomationElement* next = nullptr;
+            if (FAILED(walker->GetNextSiblingElement(cur, &next))) {
+                next = nullptr;
+            }
+            cur->Release();
+            cur = next;
+            if (budget <= 0 && cur) {
+                cur->Release();
+                break;
+            }
+        }
+    }
+}
+
 // Measures the visible dock content and groups it into one or more islands by
 // horizontal gap. Outputs the taskbar window rect plus one bounding box per
 // island (physical px, all sharing the dock's common top/bottom). Returns false
 // if nothing measurable is found (caller then falls safe to no region).
-static bool ComputeDock(IUIAutomationElement* root, RECT& winOut,
+static bool ComputeDock(IUIAutomationElement* root, HWND hWnd, RECT& winOut,
                         std::vector<RECT>& islandsOut) {
     if (FAILED(root->get_CurrentBoundingRectangle(&winOut)) ||
         !RectValid(winOut)) {
@@ -216,81 +353,72 @@ static bool ComputeDock(IUIAutomationElement* root, RECT& winOut,
     }
     const LONG winWidth = winOut.right - winOut.left;
 
-    IUIAutomationCondition* trueCond = nullptr;
-    if (FAILED(g_uia->CreateTrueCondition(&trueCond)) || !trueCond) {
+    IUIAutomationTreeWalker* walker = nullptr;
+    if (FAILED(g_uia->get_RawViewWalker(&walker)) || !walker) {
         return false;
     }
 
-    IUIAutomationElementArray* arr = nullptr;
-    HRESULT hr = root->FindAll(TreeScope_Subtree, trueCond, &arr);
-    trueCond->Release();
-    if (FAILED(hr) || !arr) {
-        return false;
-    }
+    DockScan scan;
+    int budget = 512;
+    WalkDockContent(walker, root, winWidth, 0, budget, scan);
+    walker->Release();
 
-    std::vector<RECT> items;
-    LONG dockTop = MAXLONG;
-    LONG dockBottom = MINLONG;
-
-    int count = 0;
-    arr->get_Length(&count);
-    for (int i = 0; i < count; i++) {
-        IUIAutomationElement* el = nullptr;
-        if (FAILED(arr->GetElement(i, &el)) || !el) {
-            continue;
-        }
-
-        BSTR cn = nullptr;
-        bool include = false;
-        if (SUCCEEDED(el->get_CurrentClassName(&cn)) && cn) {
-            include = IsDockContentClass(cn);
-        }
-        if (cn) {
-            SysFreeString(cn);
-        }
-
-        if (include) {
-            RECT r{};
-            if (SUCCEEDED(el->get_CurrentBoundingRectangle(&r)) &&
-                RectValid(r)) {
-                // Ignore any element at/above the container-width threshold:
-                // that's a full-width background/host, not visible dock content.
-                if ((r.right - r.left) * 100 <
-                    winWidth * g_settings.maxContentWidthPercent) {
-                    items.push_back(r);
-                    if (r.top < dockTop) dockTop = r.top;
-                    if (r.bottom > dockBottom) dockBottom = r.bottom;
-                }
-            }
-        }
-
-        el->Release();
-    }
-    arr->Release();
-
-    if (items.empty() || dockTop >= dockBottom) {
+    if (scan.items.empty() || scan.dockTop >= scan.dockBottom) {
         return false;
     }
 
     // Left-to-right, splitting into a new island wherever the gap to the next
     // element exceeds the threshold. Works for any island count (1..N): a single
     // dock yields one rect, app+tray yields two, widgets+apps+tray yields three.
-    std::sort(items.begin(), items.end(),
+    std::sort(scan.items.begin(), scan.items.end(),
               [](const RECT& a, const RECT& b) { return a.left < b.left; });
 
     islandsOut.clear();
-    LONG islLeft = items[0].left;
-    LONG islRight = items[0].right;
-    for (size_t i = 1; i < items.size(); i++) {
-        if (items[i].left - islRight > g_settings.islandGapPx) {
-            islandsOut.push_back({islLeft, dockTop, islRight, dockBottom});
-            islLeft = items[i].left;
-            islRight = items[i].right;
-        } else if (items[i].right > islRight) {
-            islRight = items[i].right;
+    LONG islLeft = scan.items[0].left;
+    LONG islRight = scan.items[0].right;
+    for (size_t i = 1; i < scan.items.size(); i++) {
+        if (scan.items[i].left - islRight > g_settings.islandGapPx) {
+            islandsOut.push_back(
+                {islLeft, scan.dockTop, islRight, scan.dockBottom});
+            islLeft = scan.items[i].left;
+            islRight = scan.items[i].right;
+        } else if (scan.items[i].right > islRight) {
+            islRight = scan.items[i].right;
         }
     }
-    islandsOut.push_back({islLeft, dockTop, islRight, dockBottom});
+    islandsOut.push_back({islLeft, scan.dockTop, islRight, scan.dockBottom});
+
+    // Ghost accommodation: an element that is present but unmeasurable still
+    // occupies visual space next to its measurable neighbor. Reserve a
+    // DPI-scaled allowance on that side so it is never clipped -- worst case
+    // some empty strip stays clickable, which beats shearing real content.
+    if (!scan.ghosts.empty() && g_settings.ghostAllowance > 0) {
+        UINT dpi = GetDpiForWindow(hWnd);
+        if (!dpi) {
+            dpi = 96;
+        }
+        const LONG allowance = MulDiv(g_settings.ghostAllowance, dpi, 96);
+        for (const auto& ghost : scan.ghosts) {
+            if (ghost.hasPrev) {
+                for (RECT& isl : islandsOut) {
+                    if (ghost.prevRect.left >= isl.left &&
+                        ghost.prevRect.right <= isl.right) {
+                        LONG want = ghost.prevRect.right + allowance;
+                        if (want > isl.right) {
+                            isl.right = want;
+                        }
+                        break;
+                    }
+                }
+            } else {
+                // Ghost precedes all measurable content: reserve to the left
+                // of the first island instead.
+                RECT& isl = islandsOut.front();
+                isl.left -= allowance;
+            }
+        }
+    }
+
     return !islandsOut.empty();
 }
 
@@ -325,18 +453,31 @@ static void UpdateWindowRegion(HWND hWnd) {
     if (SUCCEEDED(g_uia->ElementFromHandle(hWnd, &root)) && root) {
         RECT win{};
         std::vector<RECT> islands;
-        if (ComputeDock(root, win, islands)) {
+        if (ComputeDock(root, hWnd, win, islands)) {
             const LONG ww = win.right - win.left;
             const LONG wh = win.bottom - win.top;
+            // The padding covers the styled dock's own chrome (background
+            // padding, borders) beyond the measured content. That chrome is
+            // authored in DIPs, so scale by the monitor's DPI -- a raw-px
+            // value that clears the dock edge at 100% clips it at 125%+.
+            UINT dpi = GetDpiForWindow(hWnd);
+            if (!dpi) {
+                dpi = 96;
+            }
+            const LONG hPad = MulDiv(g_settings.horizontalPadding, dpi, 96);
             for (const RECT& isl : islands) {
-                LONG left = isl.left - win.left - g_settings.horizontalPadding;
-                LONG right = isl.right - win.left + g_settings.horizontalPadding;
-                LONG top = isl.top - win.top;
-                LONG bottom = isl.bottom - win.top;
+                LONG left = isl.left - win.left - hPad;
+                LONG right = isl.right - win.left + hPad;
+                // Islands span the window's full height: click-through only
+                // ever reclaims the horizontal strips beside/between islands,
+                // and SetWindowRgn clips rendering too -- a content-height
+                // rect would shave the dock background's vertical margins,
+                // borders, and rounded corners (measured content sits a few
+                // px inside the styled background).
+                LONG top = 0;
+                LONG bottom = wh;
                 if (left < 0) left = 0;
                 if (right > ww) right = ww;
-                if (top < 0) top = 0;
-                if (bottom > wh) bottom = wh;
                 // Snap an outer edge that sits against the window edge flush to
                 // it, so an edge-anchored pill (e.g. the right-aligned tray) is
                 // never clipped regardless of per-monitor DPI.
@@ -436,6 +577,10 @@ static void LoadSettings() {
 
     g_settings.horizontalPadding = Wh_GetIntSetting(L"horizontalPadding");
     if (g_settings.horizontalPadding < 0) g_settings.horizontalPadding = 0;
+
+    g_settings.ghostAllowance = Wh_GetIntSetting(L"ghostAllowance");
+    if (g_settings.ghostAllowance < 0) g_settings.ghostAllowance = 0;
+    if (g_settings.ghostAllowance > 600) g_settings.ghostAllowance = 600;
 
     g_settings.maxContentWidthPercent =
         Wh_GetIntSetting(L"maxContentWidthPercent");
