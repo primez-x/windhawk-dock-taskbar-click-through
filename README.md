@@ -1,5 +1,10 @@
 # Taskbar Dock Click-Through
 
+> **This repo has moved.** Active development now happens on the
+> [`taskbar-dock-click-through`](https://github.com/primez-x/windhawk-mods/tree/taskbar-dock-click-through)
+> branch of [primez-x/windhawk-mods](https://github.com/primez-x/windhawk-mods), a fork of the
+> official Windhawk mods collection. This repo is kept for history and will be archived.
+
 A [Windhawk](https://windhawk.net/) mod that passes mouse clicks through the
 empty area of a centered/floating Windows 11 taskbar to the windows and desktop
 beneath, sized live to the visible dock.
